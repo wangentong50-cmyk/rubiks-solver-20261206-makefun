@@ -14,7 +14,11 @@
 //   - every view is seeded with the best total found so far (fallback
 //     first), so phase-2 caps stay tight and node budget goes to
 //     enumeration instead of re-proving 21-move solutions per view;
-//   - a depth-13 premove pass in the winning view.
+//   - a depth-13 premove pass in the winning view;
+//   - a meet-in-the-middle improvement pass (see below) when the best
+//     solution is still 19+ moves: complete depth-11/12 phase-1 prefix
+//     enumeration joined against a 6-move table, checked with an exact
+//     phase-2 distance table.
 //
 // Hard work budget (the previous run's entry timed out in the final):
 // the search is bounded by fixed node counts, never the clock, so two
@@ -352,19 +356,21 @@ let PR_SF, PR_ST, PR_CS, PR_ES, PR_TF;
 function buildPrun(ma, na, mb, nb, nMoves) {
   const size = na * nb;
   const dist = new Int8Array(size).fill(-1);
-  const q = new Int32Array(size);
-  // Pre-scaled copy of ma: maS[a*nMoves+m] = ma[...] * nb.
+  const qa = new Int32Array(size), qb = new Int32Array(size);
   const maS = new Int32Array(na * nMoves);
   for (let i = 0; i < maS.length; i++) maS[i] = ma[i] * nb;
-  dist[0] = 0; q[0] = 0;
-  let head = 0, tail = 1;
+  dist[0] = 0; qa[0] = 0; qb[0] = 0;
+  let head = 0, tail = 1, d = 0;
   while (head < tail) {
-    const cur = q[head++];
-    const a = (cur / nb) | 0, b = cur % nb, d = dist[cur] + 1;
-    const baseA = a * nMoves, baseB = b * nMoves;
-    for (let m = 0; m < nMoves; m++) {
-      const ni = maS[baseA + m] + mb[baseB + m];
-      if (dist[ni] < 0) { dist[ni] = d; q[tail++] = ni; }
+    const levelEnd = tail;
+    d++;
+    while (head < levelEnd) {
+      const a = qa[head], b = qb[head]; head++;
+      const baseA = a * nMoves, baseB = b * nMoves;
+      for (let m = 0; m < nMoves; m++) {
+        const ni = maS[baseA + m] + mb[baseB + m];
+        if (dist[ni] < 0) { dist[ni] = d; qa[tail] = ma[baseA + m]; qb[tail] = mb[baseB + m]; tail++; }
+      }
     }
   }
   return dist;
@@ -395,7 +401,7 @@ function h2(cp, eu, em) {
 // ---------------------------------------------------------------- search
 // Node budgets keep the run deterministic and inside the 60-second wall:
 // every search stops at a fixed number of visited nodes, never by the clock.
-const NODES_PER_AXIS = 2200000; // per view (6 views per cube)
+const NODES_PER_AXIS = 2000000; // per view (6 views per cube)
 const NODES_PER_DEPTH = NODES_PER_AXIS;
 let p2CallCap = 30000; // per phase-2 call; raised only for the fallback solve
 const P1_PER_DEPTH = 100000; // effectively uncapped: node budget bounds enumeration
@@ -602,6 +608,200 @@ function enumPhase1(tw, fl, sl, D, countCap, onSolution, startCube, nodeCap, see
   return found;
 }
 
+
+// ---------------------------------------------------------------- MITM pass
+// Meet-in-the-middle phase-1 prefix generation, used as an improvement pass
+// after the main enumeration when the best solution is still 19+ moves.
+// A phase-1 prefix of depth D is split into A (D-6 moves, enumerated by DFS
+// with the h1 prune) and B (6 moves, from a table built once). The B table
+// maps the phase-1 coordinate triple (twist, flip, slice) that a B sequence
+// sends to G1, to every canonical B sequence doing so; it is radix-sorted by
+// that key. Joining A and B enumerates (nearly) every depth-D prefix, which
+// the sampled DFS enumeration can miss. Candidates are then checked against
+// an exact phase-2 distance table (BFS from the solved G1 state, depth 7),
+// so no phase-2 search is spent proving candidates that cannot improve.
+// All budgets are fixed node counts, never the clock.
+let P2T = null;
+function buildP2Table() {
+  if (P2T) return P2T;
+  const CAP = 1 << 21, MASK = CAP - 1;
+  const K0 = new Uint32Array(CAP), K1 = new Uint32Array(CAP);
+  const VAL = new Int32Array(CAP), OCC = new Uint8Array(CAP);
+  const hash = (cp, eu, em) => {
+    let h = Math.imul(cp ^ 0x9e3779b9, 0x85ebca6b);
+    h = Math.imul(h ^ eu, 0xc2b2ae35);
+    h ^= em * 0x27d4eb2f; h ^= h >>> 15;
+    return h & MASK;
+  };
+  const insert = (cp, eu, em, val) => {
+    let h = hash(cp, eu, em);
+    const k0 = ((cp << 16) | eu) >>> 0;
+    while (OCC[h]) {
+      if (K0[h] === k0 && K1[h] === em) return false;
+      h = (h + 1) & MASK;
+    }
+    OCC[h] = 1; K0[h] = k0; K1[h] = em; VAL[h] = val;
+    return true;
+  };
+  insert(0, 0, 0, 0);
+  let frontier = [[0, 0, 0, 0]]; // cp, eu, em, sequence packed base 10
+  for (let d = 1; d <= 7; d++) {
+    const next = [];
+    for (const [cp, eu, em, seq] of frontier) {
+      for (let k = 0; k < 10; k++) {
+        const ncp = CP_M[cp * 10 + k], neu = EU_M[eu * 10 + k], nem = EM_M[em * 10 + k];
+        const nseq = seq * 10 + k;
+        if (insert(ncp, neu, nem, nseq * 8 + d)) next.push([ncp, neu, nem, nseq]);
+      }
+    }
+    frontier = next;
+  }
+  P2T = { MASK, K0, K1, VAL, OCC, hash };
+  return P2T;
+}
+// Exact shortest phase-2 completion if it is at most 7 moves, else null.
+function phase2Exact(cp, eu, em) {
+  const t = buildP2Table();
+  let h = t.hash(cp, eu, em);
+  const k0 = ((cp << 16) | eu) >>> 0;
+  while (t.OCC[h]) {
+    if (t.K0[h] === k0 && t.K1[h] === em) {
+      const v = t.VAL[h], len = v % 8;
+      let seq = Math.floor(v / 8);
+      const fwd = new Array(len);
+      for (let i = len - 1; i >= 0; i--) { fwd[i] = seq % 10; seq = Math.floor(seq / 10); }
+      // The BFS path runs solved -> state; the solution is its inverse.
+      const out = new Array(len);
+      for (let i = 0; i < len; i++) {
+        const m = P2[fwd[len - 1 - i]];
+        const f = (m / 3) | 0, p = m % 3;
+        out[i] = P2.indexOf(f * 3 + (p === 0 ? 2 : p === 2 ? 0 : 1));
+      }
+      return out;
+    }
+    h = (h + 1) & t.MASK;
+  }
+  return null;
+}
+
+let BMAP6 = null;
+function buildBmap6() {
+  if (BMAP6) return BMAP6;
+  const CAPB = 8000000;
+  let keys = new Uint32Array(CAPB), seqs = new Int32Array(CAPB);
+  let cnt = 0;
+  const invMove = (m) => { const f = (m / 3) | 0, p = m % 3; return f * 3 + (p === 0 ? 2 : p === 2 ? 0 : 1); };
+  const oppF = (f) => (f < 3 ? f + 3 : f - 3);
+  // Generate B sequences last move first, maintaining the coordinate triple
+  // that the sequence sends to G1 (apply inverse moves to the solved triple).
+  (function dfs(pos, tw, fl, sl, nextFace, packed) {
+    if (pos < 0) {
+      keys[cnt] = (tw * 2048 + fl) * 495 + sl;
+      seqs[cnt] = packed;
+      cnt++;
+      return;
+    }
+    for (let m = 0; m < 18; m++) {
+      const f = (m / 3) | 0;
+      if (f === nextFace) continue;
+      if (nextFace >= 0 && f === oppF(nextFace) && f > nextFace) continue;
+      const im = invMove(m);
+      dfs(pos - 1, TW_M[tw * 18 + im], FL_M[fl * 18 + im], SL_M[sl * 18 + im], f, packed | (m << (5 * pos)));
+    }
+  })(5, 0, 0, 0, -1, 0);
+  // Radix sort by key, 16-bit LSD, two passes.
+  let auxK = new Uint32Array(cnt), auxS = new Int32Array(cnt);
+  keys = keys.subarray(0, cnt); seqs = seqs.subarray(0, cnt);
+  for (let pass = 0; pass < 2; pass++) {
+    const shift = pass * 16;
+    const count = new Int32Array(65536);
+    for (let i = 0; i < cnt; i++) count[(keys[i] >>> shift) & 65535]++;
+    let sum = 0;
+    for (let i = 0; i < 65536; i++) { const c = count[i]; count[i] = sum; sum += c; }
+    for (let i = 0; i < cnt; i++) {
+      const k = keys[i], idx = count[(k >>> shift) & 65535]++;
+      auxK[idx] = k; auxS[idx] = seqs[i];
+    }
+    const tk = keys; keys = auxK; auxK = tk;
+    const ts = seqs; seqs = auxS; auxS = ts;
+  }
+  BMAP6 = { keys, seqs, cnt };
+  return BMAP6;
+}
+
+let mitmACap = 850000; // A-enumeration node cap for the current collect
+let lastMitmANodes = 0;
+// Collect depth-D phase-1 prefixes whose h2 bound could beat S.bestLen.
+function mitmCollect6(S, D, coll, seenColl) {
+  const bm = buildBmap6();
+  const aDepth = D - 6;
+  if (aDepth < 0) { lastMitmANodes = 0; return 0; }
+  const cp0 = cpOf(S.cube.cp);
+  const path = new Array(aDepth);
+  let pairs = 0, aNodes = 0;
+  const aCap = mitmACap;
+  const epA = new Array(12), epWork = new Array(12), epTmp = new Array(12);
+  const keys = bm.keys, seqs = bm.seqs, cnt = bm.cnt;
+  const TW = TW_M, FL = FL_M, SL = SL_M, CPt = CP18, PSF = PR_SF, PST = PR_ST, PTF = PR_TF;
+  const bestLen = S.bestLen;
+  function dfsA(d, tw, fl, sl, cp, prev) {
+    aNodes++;
+    if (aNodes > aCap) return;
+    if (d === aDepth) {
+      if (h1(tw, fl, sl) > 6) return;
+      const key = (tw * 2048 + fl) * 495 + sl;
+      let lo = 0, hi = cnt;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (keys[mid] < key) lo = mid + 1; else hi = mid; }
+      if (lo >= cnt || keys[lo] !== key) return;
+      for (let i = 0; i < 12; i++) epA[i] = S.cube.ep[i];
+      for (let pi = 0; pi < aDepth; pi++) {
+        const mv = MOVE[path[pi]];
+        for (let i = 0; i < 12; i++) epTmp[i] = epA[mv.ep[i]];
+        for (let i = 0; i < 12; i++) epA[i] = epTmp[i];
+      }
+      for (let idx = lo; idx < cnt && keys[idx] === key; idx++) {
+        pairs++;
+        const packed = seqs[idx];
+        let cp2 = cp;
+        for (let i = 0; i < 6; i++) { const m = (packed >> (5 * i)) & 31; cp2 = CPt[cp2 * 18 + m]; }
+        for (let i = 0; i < 12; i++) epWork[i] = epA[i];
+        for (let i = 0; i < 6; i++) {
+          const m = (packed >> (5 * i)) & 31, mv = MOVE[m];
+          for (let j = 0; j < 12; j++) epTmp[j] = epWork[mv.ep[j]];
+          for (let j = 0; j < 12; j++) epWork[j] = epTmp[j];
+        }
+        const eu = permCodeRange(epWork, 0, 8, 0), em = permCodeRange(epWork, 8, 4, 8);
+        const gkey = cp2 * 967680 + eu * 24 + em;
+        if (seenColl.has(gkey)) continue;
+        seenColl.add(gkey);
+        const h = h2(cp2, eu, em);
+        if (D + h < bestLen) {
+          const B = [];
+          for (let i = 0; i < 6; i++) B.push((packed >> (5 * i)) & 31);
+          coll.push({ D, path: [...path, ...B], cp: cp2, eu, em, h, score: D + h });
+        }
+      }
+      return;
+    }
+    const R = D - d - 1;
+    for (let m = 0; m < 18; m++) {
+      const f = (m / 3) | 0;
+      if (f === prev) continue;
+      const nsl = SL[sl * 18 + m], nfl = FL[fl * 18 + m];
+      if (PSF[nsl * 2048 + nfl] > R) continue;
+      const ntw = TW[tw * 18 + m];
+      if (PST[nsl * 2187 + ntw] > R) continue;
+      if (PTF[ntw * 2048 + nfl] > R) continue;
+      path[d] = m;
+      dfsA(d + 1, ntw, nfl, nsl, CPt[cp * 18 + m], f);
+      if (aNodes > aCap) return;
+    }
+  }
+  dfsA(0, S.tw0, S.fl0, S.sl0, cp0, -1);
+  lastMitmANodes = aNodes;
+  return pairs;
+}
+
 // Solve one cube on one axis: enumerate phase-1 prefixes by increasing depth,
 // take the shortest phase-2 completion of each, keep the best total.
 // Prefixes reaching a G1 state already tried on this axis are skipped:
@@ -771,24 +971,24 @@ const N_VIEWS = 6; // frames used (x2 with inverse)
 // total. Bounded by its own node slice, counted in the cube's budget.
 // The improvement search below then only ever replaces it with something
 // shorter, so a cube always has a valid answer however hard it is.
-function fallbackSolve(cube) {
+function fallbackSolve(cube, budget = 400000, cap = 22) {
   axisNodes = 0;
   p2CallCap = 400000;
   let answer = null;
   const tw0 = twistOf(cube.co), fl0 = flipOf(cube.eo), sl0 = sliceOf(cube.ep);
   const lo = h1(tw0, fl0, sl0);
   for (let D = lo; D <= MAX_D && answer === null; D++) {
-    if (axisNodes >= 400000) break;
+    if (axisNodes >= budget) break;
     enumPhase1(tw0, fl0, sl0, D, 100000, (path, cp, ep) => {
       if (answer !== null) return;
       const eu = permCodeRange(ep, 0, 8, 0), em = permCodeRange(ep, 8, 4, 8);
-      if (h2(cp, eu, em) > 22 - D) return;
-      const p2 = phase2Search(cp, eu, em, 22 - D);
+      if (h2(cp, eu, em) > cap - D) return;
+      const p2 = phase2Search(cp, eu, em, cap - D);
       if (p2 !== null) {
         answer = { len: D + p2.length, moves: path.slice(0, D).concat(p2.map((k) => P2[k])) };
         enumStop = true;
       }
-    }, cube, 400000, 0x0BADF00D + D * 7919, null, false);
+    }, cube, budget, 0x0BADF00D + D * 7919, null, false);
   }
   p2CallCap = 30000;
   return answer;
@@ -849,6 +1049,71 @@ function solveCube(facelets) {
         best = { len: S.bestLen, moves: seq.map(view.unmap) };
       }
     }
+  }
+
+  // MITM improvement pass: a cheap depth-11 collect on each axis ranks the
+  // axes, then a depth-12 collect runs on the two most promising axes.
+  // Only exact phase-2 completions of at most 7 moves are accepted, so this
+  // pass can only shorten the answer. A-enumeration is capped per collect
+  // and per cube, by node count.
+  if (best !== null && best.len >= 19) {
+    let mitmBudget = 2800000;
+    const evenViews = [0, 2, 4].filter((vi) => vi < views.length);
+    const tryMitm = (vi, D) => {
+      if (mitmBudget <= 0) return 99;
+      const view = views[vi];
+      const S2 = {
+        cube: view.cube,
+        tw0: twistOf(view.cube.co), fl0: flipOf(view.cube.eo), sl0: sliceOf(view.cube.ep),
+        bestLen: best.len, bestMoves: null, seen: new Set(),
+      };
+      const coll = [], seenColl = new Set();
+      mitmACap = Math.min(1300000, mitmBudget);
+      mitmCollect6(S2, D, coll, seenColl);
+      mitmBudget -= lastMitmANodes;
+      coll.sort((a, b) => a.score - b.score);
+      const promise = coll.length ? coll[0].score : 99;
+      for (const c of coll) {
+        if (c.score >= best.len) break;
+        const p2 = phase2Exact(c.cp, c.eu, c.em);
+        if (p2 !== null && c.D + p2.length < best.len) {
+          const seq0 = c.path.concat(p2.map((k) => P2[k]));
+          const seq = view.invert ? invertMoves(seq0) : seq0;
+          best = { len: c.D + p2.length, moves: seq.map(view.unmap) };
+          break;
+        }
+      }
+      return promise;
+    };
+    if (best.len >= 20) {
+      const ranked = [];
+      for (const vi of evenViews) {
+        ranked.push([tryMitm(vi, 11), vi]);
+        if (best.len <= 18) break;
+      }
+      if (best.len >= 20) {
+        ranked.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+        for (const [, vi] of ranked.slice(0, 2)) {
+          tryMitm(vi, 12);
+          if (best.len <= 19) break;
+        }
+      }
+    } else {
+      for (const vi of evenViews) {
+        tryMitm(vi, 11);
+        if (best.len <= 18) break;
+      }
+    }
+  }
+  // Safety net: never leave a cube unanswered (or at 22+ moves) if a larger
+  // fallback search can find a valid solution. Bounded extra work, taken
+  // only in that rare case; counters are restored afterwards.
+  if (best === null || best.len >= 22) {
+    const savedNodes = nodes, savedTotal = totalNodes, savedCap = cubeNodeCap;
+    nodes = 0; totalNodes = 0; cubeNodeCap = 10000000;
+    const fb = fallbackSolve(cube, 3000000, 24);
+    nodes = savedNodes; totalNodes = savedTotal; cubeNodeCap = savedCap;
+    if (fb !== null && (best === null || fb.len < best.len)) best = fb;
   }
   return best;
 }
