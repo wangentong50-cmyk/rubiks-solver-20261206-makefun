@@ -24,17 +24,25 @@ move string in the half-turn metric.
   phase-2 caps stay tight.
 - A depth-13 premove pass in the winning view catches single-move
   premove solutions the main depth cap would miss.
+- When the best solution is still 19+ moves, a meet-in-the-middle pass
+  enumerates depth-11/12 phase-1 prefixes completely (a DFS-enumerated
+  head joined against a table of 6-move tails keyed by the phase-1
+  coordinates they send to G1) and checks candidates against an exact
+  phase-2 distance table (BFS to depth 7). This finds short prefixes
+  the sampled enumeration misses.
 - A quick guaranteed first solution (at most 22 moves) is found before
-  the improvement search, so every cube always has a valid answer.
+  the improvement search, so every cube always has a valid answer; a
+  larger fallback search runs if a cube would otherwise be left
+  unanswered or at 22+ moves.
 
 ## Hard work budget
 
 The search is bounded by fixed node counts, never the clock, so two
-executions write the same bytes: at most 2.2M nodes per view, 15.4M per
-cube and 154M for the whole set, whatever the cubes are, with a reserve
-kept for each cube still to come. On the practice set this runs in
-about 18 s of the 60 s wall and scores 707,227 (solutions of
-19, 20, 19, 20, 19, 19, 20, 18, 20, 16 moves).
+executions write the same bytes: at most 2.0M nodes per view in the
+main enumeration, plus a capped meet-in-the-middle pass, whatever the
+cubes are, with a reserve kept for each cube still to come. On the
+practice set this runs in about 21 s of the 60 s wall and scores
+716,323 (solutions of 19, 20, 19, 19, 19, 19, 20, 18, 19, 16 moves).
 
 ## Run it
 
