@@ -18,9 +18,10 @@ move string in the half-turn metric.
   IDA* with corner/edge pruning tables.
 - A twist x flip joint pruning table strengthens the phase-1 bound, and
   G1 states already tried on an axis are skipped.
-- Shallow phase-1 levels visit children in order of increasing child h1,
-  and a per-subtree quota (depth 2, 50 prefixes) stratifies the prefix
-  sample across the phase-1 tree instead of clustering in one corner.
+- Shallow phase-1 levels visit children in order of increasing child h1;
+  enumeration runs uncapped (no per-subtree quota) within the node
+  budget, and every view is seeded with the best total found so far so
+  phase-2 caps stay tight.
 - A depth-13 premove pass in the winning view catches single-move
   premove solutions the main depth cap would miss.
 - A quick guaranteed first solution (at most 22 moves) is found before
