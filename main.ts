@@ -8,8 +8,12 @@
 //   - twist x flip joint pruning table and G1-state dedup;
 //   - shallow phase-1 levels visit children in order of increasing child
 //     h1, so the prefix sample comes from the most promising subtrees;
-//   - stratified prefix sampling: a per-subtree quota (depth 2, 50
-//     prefixes) spreads the enumeration across the phase-1 tree;
+//   - no per-subtree quota and no per-depth prefix cap: the guided DFS
+//     enumerates as deep into promising subtrees as the node budget
+//     allows (a quota/cap was measured to cut off the winning prefixes);
+//   - every view is seeded with the best total found so far (fallback
+//     first), so phase-2 caps stay tight and node budget goes to
+//     enumeration instead of re-proving 21-move solutions per view;
 //   - a depth-13 premove pass in the winning view.
 //
 // Hard work budget (the previous run's entry timed out in the final):
@@ -394,15 +398,16 @@ function h2(cp, eu, em) {
 const NODES_PER_AXIS = 2200000; // per view (6 views per cube)
 const NODES_PER_DEPTH = NODES_PER_AXIS;
 let p2CallCap = 30000; // per phase-2 call; raised only for the fallback solve
-const P1_PER_DEPTH = 5000; // phase-1 prefixes sampled per depth and view
+const P1_PER_DEPTH = 100000; // effectively uncapped: node budget bounds enumeration
 const MAX_D = 12; // deepest phase-1 prefix in the main search
 const GUIDE_DEPTH = 3; // steer only the first levels: cheap (few nodes
 // there), and it decides which subtrees the prefix sample comes from
-// Stratified prefix sampling: the guided DFS would take its first prefixes
-// from the first 1-2 top-level subtrees, so a per-subtree quota prunes a
-// subtree once it has yielded QUOTA prefixes and the enumeration spreads.
-const QUOTA_DEPTH = 2;
-const QUOTA = 50;
+// No stratified quota: measured on practice + random sets, a per-subtree
+// quota (and a per-depth prefix cap) pruned exactly the deep subtrees
+// that yield the shortest totals. QUOTA is set so it never binds; the
+// hard node budget is the only bound.
+const QUOTA_DEPTH = 0; // quota disabled entirely
+const QUOTA = 100000;
 // Extra phase-1 depth for the premove / G1-sandwich structure: a
 // single-move premove solution is a two-phase solution whose phase-1
 // prefix is MAX_D+1 long and starts (in the original frame) with a U/D
@@ -601,12 +606,12 @@ function enumPhase1(tw, fl, sl, D, countCap, onSolution, startCube, nodeCap, see
 // take the shortest phase-2 completion of each, keep the best total.
 // Prefixes reaching a G1 state already tried on this axis are skipped:
 // a state has one set of completions, so re-trying it can only waste nodes.
-function solveAxis(cube, seedBase, udMoves = null) {
+function solveAxis(cube, seedBase, udMoves = null, capLen = Infinity) {
   // State object so the D=13 pass can run later (best-view-only mode).
   const S = {
     cube, seedBase, udMoves,
     tw0: twistOf(cube.co), fl0: flipOf(cube.eo), sl0: sliceOf(cube.ep),
-    bestLen: Infinity, bestMoves: null,
+    bestLen: capLen, bestMoves: null, // seeded with global best: only strict improvements count
     seen: new Set(),
   };
   const lo = h1(S.tw0, S.fl0, S.sl0);
@@ -615,6 +620,7 @@ function solveAxis(cube, seedBase, udMoves = null) {
   const makeOnSolution = (D) => (path, cp, ep) => {
     if (axisNodes >= NODES_PER_AXIS) return;
     const cap2 = (S.bestLen === Infinity ? 21 : S.bestLen - 1) - D;
+    if (cap2 < 0) return;
     // In G1 the UD positions hold UD edges and the slice holds slice edges,
     // so the fast Lehmer codes are exact here.
     const eu = permCodeRange(ep, 0, 8, 0), em = permCodeRange(ep, 8, 4, 8);
@@ -808,7 +814,7 @@ function solveCube(facelets) {
     views.push({ cube: v.cube, unmap: v.unmap, invert: false, seed: 0x12345678 + i * 0x9E3779B9 });
     views.push({ cube: invertCube(v.cube), unmap: v.unmap, invert: true, seed: 0x87654321 + i * 0x9E3779B9 });
   }
-  const viewStates = [];
+  const viewStates = []; let bestViewIdx = -1;
   for (let vi = 0; vi < views.length; vi++) {
     const view = views[vi];
     if (nodes >= cubeNodeCap || totalNodes >= TOTAL_NODE_CAP) break;
@@ -820,23 +826,22 @@ function solveCube(facelets) {
       const f = (view.unmap(m) / 3) | 0;
       if (f === 0 || f === 3) udMoves.push(m);
     }
-    const S = solveAxis(view.cube, view.seed, udMoves);
+    const S = solveAxis(view.cube, view.seed, udMoves, best ? best.len : 22);
     viewStates.push({ S, view });
-    if (S.bestLen !== Infinity && (best === null || S.bestLen < best.len)) {
+    if (S.bestMoves !== null && (best === null || S.bestLen < best.len)) {
       const seq = view.invert ? invertMoves(S.bestMoves) : S.bestMoves;
       best = { len: S.bestLen, moves: seq.map(view.unmap) };
+      bestViewIdx = vi;
       if (best.len <= 15) break;
     }
   }
   // Round 10, best-view-only D=13: run the extra depth only in the view
   // that won the direct solve (the premove win sits in that frame).
   if (best !== null && best.len > 15) {
-    let bi = -1;
-    for (let i = 0; i < viewStates.length; i++) {
-      if (viewStates[i].S.bestLen === best.len) { bi = i; break; }
-    }
+    const bi = bestViewIdx >= 0 ? bestViewIdx : 0;
     if (bi >= 0) {
       const { S, view } = viewStates[bi];
+      S.bestLen = Math.min(S.bestLen, best.len);
       const before = S.bestLen;
       d13Pass(S);
       if (S.bestLen < before) {
